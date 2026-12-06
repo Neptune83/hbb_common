@@ -82,8 +82,8 @@ lazy_static::lazy_static! {
             ("key", "bv7c27zsx00JS8p3MLRfMwL0DCjerRThaZYPRMsT024="),
             ("allow-websocket", "Y"),
         ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect(),
     );
     pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
