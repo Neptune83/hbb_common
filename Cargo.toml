@@ -87,6 +87,11 @@ clap = "4.5.51"
 webrtc = "0.13.0" # keep in lockstep with [dependencies] webrtc (rustc 1.75 pin, see above)
 
 
+# NEPTUNE: client certificate from the Windows certificate store (non-exportable / TPM keys)
+[target.'cfg(windows)'.dependencies]
+rustls-cng = { version = "0.7", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 users = { version = "0.11" }
 x11 = "2.21"

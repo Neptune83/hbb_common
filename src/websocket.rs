@@ -96,6 +96,13 @@ impl WsFramedStream {
         match tls_type {
             TlsType::Plain => Ok(Some(Connector::Plain)),
             TlsType::NativeTls => {
+                // NEPTUNE: the native-tls fallback cannot present the PEM client certificate.
+                // Fail closed rather than retrying without it.
+                if crate::config::tls_client_cert_path().is_some() {
+                    anyhow::bail!(
+                        "mTLS: native-tls fallback disabled while a client certificate is set"
+                    );
+                }
                 let connector = TlsConnector::builder()
                     .danger_accept_invalid_certs(danger_accept_invalid_certs)
                     .build()?;
@@ -523,7 +530,8 @@ pub fn check_ws(endpoint: &str) -> String {
     };
     let protocol = if is_domain {
         let api_server = Config::get_option("api-server");
-        if api_server.starts_with("https") {
+        // NEPTUNE: a client certificate implies TLS, without having to set an https api-server.
+        if api_server.starts_with("https") || crate::config::tls_client_cert_path().is_some() {
             "wss"
         } else {
             "ws"

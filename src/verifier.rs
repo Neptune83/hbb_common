@@ -1,7 +1,11 @@
 use crate::ResultType;
 use rustls_pki_types::{ServerName, UnixTime};
 use std::sync::Arc;
-use tokio_rustls::rustls::{self, client::WebPkiServerVerifier, ClientConfig};
+use tokio_rustls::rustls::{
+    self,
+    client::{WantsClientCert, WebPkiServerVerifier},
+    ClientConfig, ConfigBuilder,
+};
 use tokio_rustls::rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     DigitallySignedStruct, Error as TLSError, SignatureScheme,
@@ -200,6 +204,230 @@ fn webpki_server_verifier(
     Ok(verifier)
 }
 
+/// NEPTUNE: load the client certificate chain and private key from a PEM file for mutual TLS.
+/// An unreadable or invalid file is an error, so the connection fails closed instead of
+/// silently going out without a certificate.
+fn load_pem_identity(
+    path: &str,
+) -> ResultType<(
+    Vec<rustls_pki_types::CertificateDer<'static>>,
+    rustls_pki_types::PrivateKeyDer<'static>,
+)> {
+    use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|e| anyhow::anyhow!("mTLS: cannot read certificates from {path}: {e:?}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("mTLS: invalid certificate in {path}: {e:?}"))?;
+    if certs.is_empty() {
+        anyhow::bail!("mTLS: no certificate found in {path}");
+    }
+    let key = PrivateKeyDer::from_pem_file(path)
+        .map_err(|e| anyhow::anyhow!("mTLS: no usable private key in {path}: {e:?}"))?;
+    Ok((certs, key))
+}
+
+/// NEPTUNE: client certificate from the Windows certificate store, key kept in CNG (TPM).
+#[cfg(windows)]
+mod cng_client {
+    use crate::ResultType;
+    use rustls_cng::{
+        signer::CngSigningKey,
+        store::{CertStore, CertStoreType},
+    };
+    use rustls_pki_types::CertificateDer;
+    use std::sync::Arc;
+    use tokio_rustls::rustls::{client::ResolvesClientCert, sign::CertifiedKey, SignatureScheme};
+
+    #[derive(Debug)]
+    pub(super) struct StoreCertResolver {
+        key: Arc<CertifiedKey>,
+        schemes: Vec<SignatureScheme>,
+    }
+
+    impl ResolvesClientCert for StoreCertResolver {
+        fn resolve(
+            &self,
+            _acceptable_issuers: &[&[u8]],
+            sigschemes: &[SignatureScheme],
+        ) -> Option<Arc<CertifiedKey>> {
+            if self.schemes.iter().any(|s| sigschemes.contains(s)) {
+                Some(self.key.clone())
+            } else {
+                log::error!(
+                    "mTLS: the store key supports none of the server signature schemes {:?}",
+                    sigschemes
+                );
+                None
+            }
+        }
+
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    fn parse_thumbprint(hex: &str) -> ResultType<Vec<u8>> {
+        let hex: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if hex.len() != 40 {
+            anyhow::bail!("mTLS: store thumbprint must be a 40-hex-digit SHA-1");
+        }
+        (0..40)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| anyhow::anyhow!(e)))
+            .collect()
+    }
+
+    /// Template OIDs accepted by the RustDesk ForwardAuth on SRV-PROXY (port 8789).
+    const TEMPLATE_OIDS: &[&str] = &[
+        // NEPTUNE-mTLS-Rustdesk
+        "1.3.6.1.4.1.311.21.8.4444366.7743757.12209324.14774754.13375118.183.6829897.198284",
+        // NEPTUNE-mTLS-VIP
+        "1.3.6.1.4.1.311.21.8.4444366.7743757.12209324.14774754.13375118.183.14309294.16282763",
+    ];
+
+    /// DER encoding of an OID (tag, length, value).
+    fn der_oid(oid: &str) -> Vec<u8> {
+        let arcs: Vec<u64> = oid.split('.').filter_map(|x| x.parse().ok()).collect();
+        let mut body = Vec::new();
+        for mut n in std::iter::once(arcs[0] * 40 + arcs[1]).chain(arcs[2..].iter().copied()) {
+            let mut tmp = vec![(n & 0x7f) as u8];
+            n >>= 7;
+            while n > 0 {
+                tmp.insert(0, (n & 0x7f) as u8 | 0x80);
+                n >>= 7;
+            }
+            body.extend(tmp);
+        }
+        let mut out = vec![0x06, body.len() as u8];
+        out.extend(body);
+        out
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// FILETIME (100 ns since 1601) to 100 ns since the Unix epoch.
+    fn filetime(ft: &windows_sys::Win32::Foundation::FILETIME) -> i128 {
+        (((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64) as i128
+            - 116_444_736_000_000_000
+    }
+
+    fn now_100ns() -> i128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_nanos() / 100) as i128)
+            .unwrap_or_default()
+    }
+
+    fn build(
+        context: &rustls_cng::cert::CertContext,
+        store_type: CertStoreType,
+        label: &str,
+    ) -> ResultType<Arc<StoreCertResolver>> {
+        // silent: never pop up a CNG/TPM prompt, in particular from the service.
+        let key = context.acquire_key(true).map_err(|e| {
+            anyhow::anyhow!("mTLS: cannot open the private key ({store_type:?}): {e:?}")
+        })?;
+        let signing_key = CngSigningKey::new(key)
+            .map_err(|e| anyhow::anyhow!("mTLS: unsupported private key: {e:?}"))?;
+        let schemes = signing_key.supported_schemes().to_vec();
+        let chain: Vec<CertificateDer<'static>> = context
+            .as_chain_der()
+            .map_err(|e| anyhow::anyhow!("mTLS: cannot build the certificate chain: {e:?}"))?
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+        if chain.is_empty() {
+            anyhow::bail!("mTLS: empty certificate chain");
+        }
+        log::info!("mTLS: client certificate {label} taken from {store_type:?}\\My");
+        Ok(Arc::new(StoreCertResolver {
+            key: Arc::new(CertifiedKey::new(chain, Arc::new(signing_key))),
+            schemes,
+        }))
+    }
+
+    /// `auto`: newest valid NEPTUNE-mTLS-Rustdesk / VIP certificate whose key is usable, looked
+    /// up in CurrentUser\\My (UI process) then LocalMachine\\My (service running as SYSTEM).
+    /// Otherwise a SHA-1 thumbprint.
+    pub(super) fn resolver(selector: &str) -> ResultType<Arc<StoreCertResolver>> {
+        let auto = selector.eq_ignore_ascii_case("auto");
+        let hash = if auto {
+            Vec::new()
+        } else {
+            parse_thumbprint(selector)?
+        };
+        let oids: Vec<Vec<u8>> = TEMPLATE_OIDS.iter().map(|o| der_oid(o)).collect();
+        let now = now_100ns();
+        let mut last_err = None;
+        for store_type in [CertStoreType::CurrentUser, CertStoreType::LocalMachine] {
+            let store = match CertStore::open(store_type, "my") {
+                Ok(store) => store,
+                Err(e) => {
+                    last_err = Some(format!("{store_type:?}: {e:?}"));
+                    continue;
+                }
+            };
+            if !auto {
+                if let Some(context) = store.find_by_sha1(&hash)?.into_iter().next() {
+                    return build(&context, store_type, selector);
+                }
+                continue;
+            }
+            let mut candidates: Vec<(i128, rustls_cng::cert::CertContext)> = store
+                .find_all()?
+                .into_iter()
+                .filter_map(|c| {
+                    let info = unsafe { &*c.inner().pCertInfo };
+                    let (from, to) = (filetime(&info.NotBefore), filetime(&info.NotAfter));
+                    let ok =
+                        from <= now && now < to && oids.iter().any(|oid| contains(c.as_der(), oid));
+                    ok.then_some((from, c))
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
+            for (_, context) in candidates {
+                match build(&context, store_type, "auto (VIP/RustDesk)") {
+                    Ok(resolver) => return Ok(resolver),
+                    Err(e) => last_err = Some(format!("{e}")), // e.g. no private key here
+                }
+            }
+        }
+        anyhow::bail!(
+            "mTLS: no usable {} certificate in CurrentUser\\My nor LocalMachine\\My{}",
+            if auto {
+                "NEPTUNE-mTLS-VIP / NEPTUNE-mTLS-Rustdesk"
+            } else {
+                selector
+            },
+            last_err.map(|e| format!(" ({e})")).unwrap_or_default()
+        )
+    }
+}
+
+/// NEPTUNE: finish a rustls client config, with the client certificate when one is configured.
+fn finish_client_auth(
+    builder: ConfigBuilder<ClientConfig, WantsClientCert>,
+) -> ResultType<ClientConfig> {
+    let Some(setting) = crate::config::tls_client_cert_path() else {
+        return Ok(builder.with_no_client_auth());
+    };
+    if let Some(thumbprint) = setting.strip_prefix("store:") {
+        #[cfg(windows)]
+        {
+            return Ok(builder.with_client_cert_resolver(cng_client::resolver(thumbprint.trim())?));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = thumbprint;
+            anyhow::bail!("mTLS: store: client certificates are only supported on Windows");
+        }
+    }
+    let (certs, key) = load_pem_identity(&setting)?;
+    Ok(builder.with_client_auth_cert(certs, key)?)
+}
+
 pub fn client_config(danger_accept_invalid_cert: bool) -> ResultType<ClientConfig> {
     if danger_accept_invalid_cert {
         client_config_danger()
@@ -220,35 +448,32 @@ pub fn client_config_safe() -> ResultType<ClientConfig> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         match FallbackPlatformVerifier::with_platform_fallback(webpki_verifier.clone(), provider) {
-            Ok(fallback_verifier) => {
-                let config = config_builder
+            Ok(fallback_verifier) => finish_client_auth(
+                config_builder
                     .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(fallback_verifier))
-                    .with_no_client_auth();
-                Ok(config)
-            }
+                    .with_custom_certificate_verifier(Arc::new(fallback_verifier)),
+            ),
             Err(e) => {
                 log::error!(
                     "Failed to create fallback verifier: {:?}, use webpki verifier instead",
                     e
                 );
-                let config = config_builder
-                    .with_webpki_verifier(webpki_verifier)
-                    .with_no_client_auth();
-                Ok(config)
+                finish_client_auth(config_builder.with_webpki_verifier(webpki_verifier))
             }
         }
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let config = config_builder
-            .with_webpki_verifier(webpki_verifier)
-            .with_no_client_auth();
-        Ok(config)
+        finish_client_auth(config_builder.with_webpki_verifier(webpki_verifier))
     }
 }
 
 pub fn client_config_danger() -> ResultType<ClientConfig> {
+    // NEPTUNE: never reached with a client certificate (see allow_insecure_tls_fallback), but
+    // the certificate is never offered to an unverified server in any case.
+    if crate::config::tls_client_cert_path().is_some() {
+        anyhow::bail!("mTLS: refusing an unverified TLS server while a client certificate is set");
+    }
     let config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerifier))

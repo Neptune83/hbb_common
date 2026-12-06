@@ -73,7 +73,19 @@ lazy_static::lazy_static! {
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
     pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
-    pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+    // NEPTUNE: server, key, API and WebSocket are forced (cannot be changed in the client UI).
+    pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(
+        [
+            ("custom-rendezvous-server", "rustdesk.neptune83.fr"),
+            ("relay-server", "rustdesk.neptune83.fr"),
+            ("api-server", "https://rustdesk.neptune83.fr"),
+            ("key", "bv7c27zsx00JS8p3MLRfMwL0DCjerRThaZYPRMsT024="),
+            ("allow-websocket", "Y"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect(),
+    );
     pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref OVERWRITE_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref DEFAULT_LOCAL_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
@@ -2990,7 +3002,29 @@ pub fn use_ws() -> bool {
     option2bool(option, &Config::get_option(option))
 }
 
+/// NEPTUNE: client certificate for mutual TLS. Unset on Windows means `store:auto`: the newest
+/// valid NEPTUNE-mTLS-VIP / NEPTUNE-mTLS-Rustdesk certificate with its key. "none" disables it.
+pub fn tls_client_cert_path() -> Option<String> {
+    let path = Config::get_option(keys::OPTION_TLS_CLIENT_CERT);
+    let path = path.trim();
+    if path.eq_ignore_ascii_case("none") {
+        None
+    } else if path.is_empty() {
+        if cfg!(windows) {
+            Some("store:auto".to_owned())
+        } else {
+            None
+        }
+    } else {
+        Some(path.to_owned())
+    }
+}
+
 pub fn allow_insecure_tls_fallback() -> bool {
+    // NEPTUNE: never fall back to an unverified server when a client certificate is configured.
+    if tls_client_cert_path().is_some() {
+        return false;
+    }
     let option = keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK;
     option2bool(option, &Config::get_option(option))
 }
@@ -3024,6 +3058,11 @@ pub mod keys {
     pub const OPTION_RELAY_SERVER: &str = "relay-server";
     pub const OPTION_ICE_SERVERS: &str = "ice-servers";
     pub const OPTION_ALLOW_INSECURE_TLS_FALLBACK: &str = "allow-insecure-tls-fallback";
+    /// NEPTUNE: client certificate presented to the WebSocket (wss://) reverse proxy for mutual
+    /// TLS. Either the path of a PEM file holding the certificate and its private key, or, on
+    /// Windows, `store:<SHA-1 thumbprint>` for a certificate of the CurrentUser\My or
+    /// LocalMachine\My store whose key stays in CNG (TPM, non-exportable). Empty: no client cert.
+    pub const OPTION_TLS_CLIENT_CERT: &str = "tls-client-cert";
     pub const OPTION_ALLOW_WEBRTC_CC: &str = "allow-webrtc-congestion-control";
     pub const OPTION_ALLOW_HOSTNAME_AS_ID: &str = "allow-hostname-as-id";
     pub const OPTION_DISABLE_CHANGE_PERMANENT_PASSWORD: &str = "disable-change-permanent-password";
