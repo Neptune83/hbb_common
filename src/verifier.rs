@@ -235,13 +235,100 @@ mod cng_client {
         store::{CertStore, CertStoreType},
     };
     use rustls_pki_types::CertificateDer;
-    use std::sync::Arc;
-    use tokio_rustls::rustls::{client::ResolvesClientCert, sign::CertifiedKey, SignatureScheme};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio_rustls::rustls::{
+        client::ResolvesClientCert,
+        sign::{CertifiedKey, Signer, SigningKey},
+        SignatureAlgorithm, SignatureScheme,
+    };
 
     #[derive(Debug)]
     pub(super) struct StoreCertResolver {
         key: Arc<CertifiedKey>,
         schemes: Vec<SignatureScheme>,
+        /// false: RSA key whose RSA-PSS signatures TLS servers reject (see probe_rsa_pss).
+        pss_ok: bool,
+    }
+
+    impl StoreCertResolver {
+        /// The key can only sign PKCS#1 v1.5, which TLS 1.3 forbids for CertificateVerify.
+        pub(super) fn tls12_only(&self) -> bool {
+            !self.pss_ok
+        }
+    }
+
+    const PKCS1_SCHEMES: &[SignatureScheme] = &[
+        SignatureScheme::RSA_PKCS1_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA384,
+        SignatureScheme::RSA_PKCS1_SHA512,
+    ];
+
+    /// RSA key restricted to PKCS#1 v1.5 signatures: Go (Traefik) offers RSA-PSS first in
+    /// TLS 1.2 too, so the PSS schemes must not even be chosen.
+    #[derive(Debug)]
+    struct Pkcs1Only(Arc<dyn SigningKey>);
+
+    impl SigningKey for Pkcs1Only {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            let offered: Vec<SignatureScheme> = offered
+                .iter()
+                .copied()
+                .filter(|s| PKCS1_SCHEMES.contains(s))
+                .collect();
+            self.0.choose_scheme(&offered)
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0.algorithm()
+        }
+    }
+
+    /// Some TPMs (TPM 2.0 firmware of spec revision 1.16, e.g. Intel PTT 11.x) ignore the
+    /// requested RSA-PSS salt length and always use the largest one. TLS requires a salt as long
+    /// as the hash, so servers answer decrypt_error ("invalid signature by the client
+    /// certificate"). Sign once with RSA-PSS and check the result against the certificate's
+    /// public key, like the server will; cached per certificate (one TPM signature per process).
+    fn rsa_pss_usable(context: &rustls_cng::cert::CertContext, key: &dyn SigningKey) -> bool {
+        static CACHE: OnceLock<Mutex<HashMap<Vec<u8>, bool>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        let der = context.as_der().to_vec();
+        if let Some(ok) = cache.lock().ok().and_then(|c| c.get(&der).copied()) {
+            return ok;
+        }
+        let ok = probe_rsa_pss(context, key);
+        if let Ok(mut c) = cache.lock() {
+            c.insert(der, ok);
+        }
+        ok
+    }
+
+    fn probe_rsa_pss(context: &rustls_cng::cert::CertContext, key: &dyn SigningKey) -> bool {
+        const MSG: &[u8] = b"NEPTUNE mTLS RSA-PSS self-test";
+        let Some(signer) = key.choose_scheme(&[SignatureScheme::RSA_PSS_SHA256]) else {
+            return false;
+        };
+        let sig = match signer.sign(MSG) {
+            Ok(sig) => sig,
+            Err(e) => {
+                log::warn!("mTLS: the key refused an RSA-PSS signature: {e:?}");
+                return false;
+            }
+        };
+        // subjectPublicKey of the certificate (RSAPublicKey DER), as webpki verifies it.
+        let spk = unsafe {
+            let blob = &(*context.inner().pCertInfo).SubjectPublicKeyInfo.PublicKey;
+            std::slice::from_raw_parts(blob.pbData, blob.cbData as usize)
+        };
+        tokio_rustls::rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == SignatureScheme::RSA_PSS_SHA256)
+            .map_or(false, |(_, algs)| {
+                algs.iter()
+                    .any(|alg| alg.verify_signature(spk, MSG, &sig).is_ok())
+            })
     }
 
     impl ResolvesClientCert for StoreCertResolver {
@@ -331,7 +418,21 @@ mod cng_client {
         })?;
         let signing_key = CngSigningKey::new(key)
             .map_err(|e| anyhow::anyhow!("mTLS: unsupported private key: {e:?}"))?;
-        let schemes = signing_key.supported_schemes().to_vec();
+        let pss_ok = signing_key.algorithm() != SignatureAlgorithm::RSA
+            || rsa_pss_usable(context, &signing_key);
+        let (signing_key, schemes): (Arc<dyn SigningKey>, Vec<SignatureScheme>) = if pss_ok {
+            let schemes = signing_key.supported_schemes().to_vec();
+            (Arc::new(signing_key), schemes)
+        } else {
+            log::warn!(
+                "mTLS: this TPM signs RSA-PSS with a salt length TLS rejects; \
+                 using TLS 1.2 with PKCS#1 v1.5 signatures for this certificate"
+            );
+            (
+                Arc::new(Pkcs1Only(Arc::new(signing_key))),
+                PKCS1_SCHEMES.to_vec(),
+            )
+        };
         let chain: Vec<CertificateDer<'static>> = context
             .as_chain_der()
             .map_err(|e| anyhow::anyhow!("mTLS: cannot build the certificate chain: {e:?}"))?
@@ -343,8 +444,9 @@ mod cng_client {
         }
         log::info!("mTLS: client certificate {label} taken from {store_type:?}\\My");
         Ok(Arc::new(StoreCertResolver {
-            key: Arc::new(CertifiedKey::new(chain, Arc::new(signing_key))),
+            key: Arc::new(CertifiedKey::new(chain, signing_key)),
             schemes,
+            pss_ok,
         }))
     }
 
@@ -406,26 +508,58 @@ mod cng_client {
     }
 }
 
+/// NEPTUNE: the configured client certificate, loaded once per client config.
+enum ClientIdentity {
+    None,
+    Pem(
+        Vec<rustls_pki_types::CertificateDer<'static>>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    ),
+    #[cfg(windows)]
+    Store(Arc<cng_client::StoreCertResolver>),
+}
+
+impl ClientIdentity {
+    fn load() -> ResultType<Self> {
+        let Some(setting) = crate::config::tls_client_cert_path() else {
+            return Ok(Self::None);
+        };
+        if let Some(thumbprint) = setting.strip_prefix("store:") {
+            #[cfg(windows)]
+            {
+                return Ok(Self::Store(cng_client::resolver(thumbprint.trim())?));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = thumbprint;
+                anyhow::bail!("mTLS: store: client certificates are only supported on Windows");
+            }
+        }
+        let (certs, key) = load_pem_identity(&setting)?;
+        Ok(Self::Pem(certs, key))
+    }
+
+    /// TPM key that can only sign PKCS#1 v1.5: the connection must stay on TLS 1.2.
+    fn tls12_only(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::Store(resolver) => resolver.tls12_only(),
+            _ => false,
+        }
+    }
+}
+
 /// NEPTUNE: finish a rustls client config, with the client certificate when one is configured.
 fn finish_client_auth(
     builder: ConfigBuilder<ClientConfig, WantsClientCert>,
+    identity: ClientIdentity,
 ) -> ResultType<ClientConfig> {
-    let Some(setting) = crate::config::tls_client_cert_path() else {
-        return Ok(builder.with_no_client_auth());
-    };
-    if let Some(thumbprint) = setting.strip_prefix("store:") {
+    Ok(match identity {
+        ClientIdentity::None => builder.with_no_client_auth(),
+        ClientIdentity::Pem(certs, key) => builder.with_client_auth_cert(certs, key)?,
         #[cfg(windows)]
-        {
-            return Ok(builder.with_client_cert_resolver(cng_client::resolver(thumbprint.trim())?));
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = thumbprint;
-            anyhow::bail!("mTLS: store: client certificates are only supported on Windows");
-        }
-    }
-    let (certs, key) = load_pem_identity(&setting)?;
-    Ok(builder.with_client_auth_cert(certs, key)?)
+        ClientIdentity::Store(resolver) => builder.with_client_cert_resolver(resolver),
+    })
 }
 
 pub fn client_config(danger_accept_invalid_cert: bool) -> ResultType<ClientConfig> {
@@ -442,7 +576,14 @@ pub fn client_config_safe() -> ResultType<ClientConfig> {
     // https://github.com/rustls/rustls/pull/2599
     // This approach is consistent with tokio-tungstenite's usage:
     // https://github.com/snapview/tokio-tungstenite/blob/35d110c24c9d030d1608ec964d70c789dfb27452/src/tls.rs#L126
-    let config_builder = rustls::ClientConfig::builder();
+    let identity = ClientIdentity::load()?;
+    // NEPTUNE: TLS 1.2 only for a TPM key limited to PKCS#1 v1.5 (rustls 0.23, pinned by
+    // tokio-rustls 0.26, still has builder_with_protocol_versions).
+    let config_builder = if identity.tls12_only() {
+        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+    } else {
+        rustls::ClientConfig::builder()
+    };
     let provider = config_builder.crypto_provider().clone();
     let webpki_verifier = webpki_server_verifier(provider.clone())?;
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -452,19 +593,26 @@ pub fn client_config_safe() -> ResultType<ClientConfig> {
                 config_builder
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(fallback_verifier)),
+                identity,
             ),
             Err(e) => {
                 log::error!(
                     "Failed to create fallback verifier: {:?}, use webpki verifier instead",
                     e
                 );
-                finish_client_auth(config_builder.with_webpki_verifier(webpki_verifier))
+                finish_client_auth(
+                    config_builder.with_webpki_verifier(webpki_verifier),
+                    identity,
+                )
             }
         }
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        finish_client_auth(config_builder.with_webpki_verifier(webpki_verifier))
+        finish_client_auth(
+            config_builder.with_webpki_verifier(webpki_verifier),
+            identity,
+        )
     }
 }
 
