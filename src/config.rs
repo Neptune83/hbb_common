@@ -72,7 +72,15 @@ lazy_static::lazy_static! {
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
-    pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+    // NEPTUNE: RustDesk greys its settings while the device is being controlled unless
+    // allow-remote-config-modification is on; NEPTUNE sessions already require mTLS + password.
+    // A default only: a poste can turn the protection back on in Settings > Security.
+    pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(
+        [("allow-remote-config-modification", "Y")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
     // NEPTUNE: server, key, API and WebSocket are forced (cannot be changed in the client UI).
     pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(
         [
